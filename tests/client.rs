@@ -3769,3 +3769,24 @@ async fn http2_poll_ready_retains_received_goaway() {
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn canceled_queued_empty_request_keeps_slot_until_dispatch_disposal() {
+    let (io, _peer) = tokio::io::duplex(4096);
+    let (mut client, connection) = hyper::client::conn::http2::Builder::new(support::TokioExecutor)
+        .discard_informational_responses(true)
+        .handshake::<_, http_body_util::Empty<Bytes>>(TokioIo::new(io))
+        .await
+        .unwrap();
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let slot = slots.clone().try_acquire_owned().unwrap();
+    let request = Request::get("http://example.com/")
+        .extension(h2::client::SubmissionSlot(std::sync::Arc::new(slot)))
+        .body(http_body_util::Empty::new())
+        .unwrap();
+    let response = client.try_send_request(request);
+    drop(response);
+    assert_eq!(slots.available_permits(), 0);
+    drop(connection);
+    assert_eq!(slots.available_permits(), 1);
+}
