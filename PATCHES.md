@@ -314,3 +314,19 @@ The Linux focused witness
 checks the received prefix, refusal and that a final head can still be written.
 It passed on the patch against `d4d96689` with Boundless's h2 pin. The Boundless
 peer tests cover independently withdrawing demand between frames.
+
+## Direct HTTP/2 informational response selection
+
+The direct HTTP/2 builder forwards `discard_informational_responses` to
+h2. Boundless selects it for gRPC Links, whose response API exposes the
+final head. Hyper's existing dispatcher passes h2 the request extensions.
+A caller's private submission slot therefore stays with a queued envelope
+and later follows the native h2 stream. Dropping the caller's future
+does not dispose of the envelope. Upstream uses the same dispatcher
+ownership and leaves interim heads to h2.
+
+Pool run `rt-d9ef9599ce9f411ea1c9e0e147ed9733` tested `e5051189` on
+macOS against h2 `e6f06709549c7ea844d851bda1563d318e502a6e`. All 191
+selected library and client tests passed, including cancellation of an
+empty queued envelope before dispatcher disposal. Strict Clippy reported
+seven diagnostics in unchanged source under Rust 1.97.
