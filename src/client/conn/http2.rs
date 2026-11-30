@@ -412,6 +412,13 @@ where
         self
     }
 
+    /// Discards validated informational responses before the HTTP/2 stream
+    /// queues them. The default preserves the underlying client's behavior.
+    pub fn discard_informational_responses(&mut self, discard: bool) -> &mut Self {
+        self.h2_builder.discard_informational_responses = discard;
+        self
+    }
+
     /// Sets the max size of received header frames.
     ///
     /// Default is currently 16KB, but can change.
