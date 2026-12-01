@@ -21,10 +21,12 @@ use crate::proto;
 use crate::rt::bounds::Http2ClientConnExec;
 use crate::rt::Timer;
 
+type RequestDispatch<B> = dispatch::UnboundedSender<Request<B>, Response<IncomingBody>>;
+
 /// The sender side of an established connection.
 pub struct SendRequest<B> {
     close_reason: proto::h2::client::CloseReason,
-    dispatch: dispatch::UnboundedSender<Request<B>, Response<IncomingBody>>,
+    dispatch: RequestDispatch<B>,
     submissions: Option<Arc<Semaphore>>,
 }
 
@@ -116,10 +118,7 @@ impl<B> SendRequest<B> {
     /// If the associated connection is closed, this returns an Error.
     pub fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<crate::Result<()>> {
         if self.is_closed() {
-            Poll::Ready(Err(self
-                .close_reason
-                .error()
-                .map_or_else(crate::Error::new_closed, crate::Error::new_h2)))
+            Poll::Ready(Err(self.closed_error()))
         } else {
             Poll::Ready(Ok(()))
         }
@@ -148,6 +147,12 @@ impl<B> SendRequest<B> {
     /// Checks if the connection side has been closed.
     pub fn is_closed(&self) -> bool {
         self.dispatch.is_closed()
+    }
+
+    fn closed_error(&self) -> crate::Error {
+        self.close_reason
+            .error()
+            .map_or_else(crate::Error::new_closed, crate::Error::new_h2)
     }
 }
 
@@ -181,8 +186,16 @@ where
         &mut self,
         req: Request<B>,
     ) -> impl Future<Output = crate::Result<Response<IncomingBody>>> {
-        let response = self.try_send_request(req);
-        async move { response.await.map_err(TrySendError::into_error) }
+        let queued = self.submit(req, RequestDispatch::send);
+        async move {
+            let mut response = queued
+                .await
+                .map_err(TrySendError::into_error)?
+                .await
+                .expect("dispatch dropped without returning error")?;
+            response.body_mut().returned();
+            Ok(response)
+        }
     }
 
     /// Sends a `Request` on the associated connection.
@@ -193,65 +206,58 @@ where
     ///
     /// If there was an error before trying to serialize the request to the
     /// connection, the message will be returned as part of this error.
-    #[allow(clippy::result_large_err)]
     pub fn try_send_request(
         &mut self,
         req: Request<B>,
     ) -> impl Future<Output = Result<Response<IncomingBody>, TrySendError<Request<B>>>> {
+        let queued = self.submit(req, RequestDispatch::try_send);
+        async move {
+            let mut response = queued
+                .await?
+                .await
+                .expect("dispatch dropped without returning error")?;
+            response.body_mut().returned();
+            Ok(response)
+        }
+    }
+
+    fn submit<T>(
+        &mut self,
+        req: Request<B>,
+        enqueue: impl FnOnce(&mut RequestDispatch<B>, Request<B>) -> Result<T, Request<B>>,
+    ) -> impl Future<Output = Result<T, TrySendError<Request<B>>>> {
         let (sent, waiting) = match &self.submissions {
-            Some(slots) => (None, Some((self.clone(), slots.clone(), req))),
-            None => (Some(self.dispatch.try_send(req)), None),
+            Some(slots) => (None, Some((self.clone(), slots.clone(), req, enqueue))),
+            None => (Some(enqueue(&mut self.dispatch, req)), None),
         };
         async move {
-            let sent = match waiting {
-                Some((mut sender, slots, mut req)) => {
+            match waiting {
+                Some((mut sender, slots, mut req, enqueue)) => {
                     let permit = match slots.acquire_owned().await {
                         Ok(permit) => permit,
                         Err(_) => {
                             return Err(TrySendError {
-                                error: sender
-                                    .close_reason
-                                    .error()
-                                    .map_or_else(crate::Error::new_closed, crate::Error::new_h2),
+                                error: sender.closed_error(),
                                 message: Some(req),
                             });
                         }
                     };
                     req.extensions_mut()
                         .insert(h2::client::SubmissionSlot(Arc::new(permit)));
-                    match sender.dispatch.try_send(req) {
-                        Ok(sent) => Ok(sent),
-                        Err(req) => {
-                            return Err(TrySendError {
-                                error: sender
-                                    .close_reason
-                                    .error()
-                                    .map_or_else(crate::Error::new_closed, crate::Error::new_h2),
-                                message: Some(req),
-                            });
-                        }
-                    }
-                }
-                None => sent.expect("unlimited submission is enqueued eagerly"),
-            };
-            match sent {
-                Ok(rx) => match rx.await {
-                    Ok(Ok(mut res)) => {
-                        res.body_mut().returned();
-                        Ok(res)
-                    }
-                    Ok(Err(err)) => Err(err),
-                    // this is definite bug if it happens, but it shouldn't happen!
-                    Err(_) => panic!("dispatch dropped without returning error"),
-                },
-                Err(req) => {
-                    debug!("connection was not ready");
-                    let error = crate::Error::new_canceled().with("connection was not ready");
-                    Err(TrySendError {
-                        error,
+                    enqueue(&mut sender.dispatch, req).map_err(|req| TrySendError {
+                        error: sender.closed_error(),
                         message: Some(req),
                     })
                 }
+                None => sent
+                    .expect("unlimited submission is enqueued eagerly")
+                    .map_err(|req| {
+                        debug!("connection was not ready");
+                        TrySendError {
+                            error: crate::Error::new_canceled().with("connection was not ready"),
+                            message: Some(req),
+                        }
+                    }),
             }
         }
     }

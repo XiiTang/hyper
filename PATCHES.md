@@ -350,3 +350,11 @@ Windows pool rt-2eb444fbb6604330ae6f57694dcbf820 passed 193 Hyper tests with
 the selected h2 pin. The tests hold a native response across canceled and
 waiting sends and check that GOAWAY wakes an unsent waiter while the accepted
 body remains readable.
+
+Both send entries use the same optional slot admission. The public
+`send_request` uses upstream's non-retrying callback. A dispatch shutdown
+disposes its unsent Body when the queue closes, even if the response future
+stays unpolled. `try_send_request` keeps upstream's recoverable callback and
+returns an unsent request in its error. The regression
+`closing_h2_dispatch_disposes_the_unsent_body_without_polling_its_answer`
+checks the two callbacks with and without the cap.

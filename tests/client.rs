@@ -3792,6 +3792,67 @@ async fn canceled_queued_empty_request_keeps_slot_until_dispatch_disposal() {
 }
 
 #[tokio::test]
+async fn closing_h2_dispatch_disposes_the_unsent_body_without_polling_its_answer() {
+    use http_body_util::Full;
+    use tokio::sync::oneshot;
+
+    struct DropWitness(Option<oneshot::Sender<()>>);
+    impl AsRef<[u8]> for DropWitness {
+        fn as_ref(&self) -> &[u8] {
+            b"body"
+        }
+    }
+    impl Drop for DropWitness {
+        fn drop(&mut self) {
+            let _ = self.0.take().unwrap().send(());
+        }
+    }
+
+    for capped in [false, true] {
+        let (io, _peer) = tokio::io::duplex(4096);
+        let mut builder = hyper::client::conn::http2::Builder::new(support::TokioExecutor);
+        if capped {
+            builder.max_submissions(2);
+        }
+        let (mut client, connection) = builder.handshake(TokioIo::new(io)).await.unwrap();
+        let request = |dropped| {
+            Request::post("http://example.com/")
+                .body(Full::new(Bytes::from_owner(DropWitness(Some(dropped)))))
+                .unwrap()
+        };
+        let (drop_plain, mut plain_dropped) = oneshot::channel();
+        let (drop_retry, mut retry_dropped) = oneshot::channel();
+        let plain = client.send_request(request(drop_plain));
+        let retry = client.try_send_request(request(drop_retry));
+        tokio::pin!(plain, retry);
+        if capped {
+            // Poll just far enough to submit the two requests to the unpolled driver.
+            assert!(futures_util::poll!(&mut plain).is_pending());
+            assert!(futures_util::poll!(&mut retry).is_pending());
+        }
+        assert!(matches!(
+            plain_dropped.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(connection);
+        plain_dropped.try_recv().unwrap();
+        assert!(matches!(
+            retry_dropped.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        assert!(plain.await.is_err());
+        let mut refused = retry.await.unwrap_err();
+        drop(
+            refused
+                .take_message()
+                .expect("retry can recover its unsent Body"),
+        );
+        retry_dropped.try_recv().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_full_h2_submission_limit_keeps_the_waiter_out_of_dispatch() {
     use http_body_util::Empty;
 
