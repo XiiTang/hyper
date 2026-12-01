@@ -3827,8 +3827,12 @@ async fn closing_h2_dispatch_disposes_the_unsent_body_without_polling_its_answer
         tokio::pin!(plain, retry);
         if capped {
             // Poll just far enough to submit the two requests to the unpolled driver.
-            assert!(futures_util::poll!(&mut plain).is_pending());
-            assert!(futures_util::poll!(&mut retry).is_pending());
+            future::poll_fn(|cx| {
+                assert!(plain.as_mut().poll(cx).is_pending());
+                assert!(retry.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
         }
         assert!(matches!(
             plain_dropped.try_recv(),
