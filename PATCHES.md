@@ -358,3 +358,7 @@ stays unpolled. `try_send_request` keeps upstream's recoverable callback and
 returns an unsent request in its error. The regression
 `closing_h2_dispatch_disposes_the_unsent_body_without_polling_its_answer`
 checks the two callbacks with and without the cap.
+
+On Windows, pool run `rt-d783f80aa82c4a24957b152131b8f2f0` passed all 194
+selected Hyper library and client tests at `db6296bb`, including the disposal
+regression, with the selected h2 pin.
