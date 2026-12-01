@@ -330,3 +330,23 @@ macOS against h2 `e6f06709549c7ea844d851bda1563d318e502a6e`. All 191
 selected library and client tests passed, including cancellation of an
 empty queued envelope before dispatcher disposal. Strict Clippy reported
 seven diagnostics in unchanged source under Rust 1.97.
+
+## Bounded HTTP/2 submissions for the pooled outbound client
+
+Upstream sends eagerly through the cloneable unbounded dispatcher. h2's peer
+stream setting applies after this queue. The optional physical connection cap
+keeps the request in its sender future until it owns a slot and passes that
+slot to h2 when the request is opened. Its upload and response tasks retain
+the same slot through disposal. Default senders still enqueue eagerly.
+
+Upstream cancellation drops the response callback and resets an opened stream.
+Canceling a new capacity waiter instead drops its unsent request. A native
+GOAWAY wakes the dispatcher to collect h2's actual error before closing the
+slot semaphore. The waiter receives the unsent request and that error even
+while an accepted stream still uses the connection. An ordinary connection
+drop also closes the semaphore.
+
+Windows pool rt-2eb444fbb6604330ae6f57694dcbf820 passed 193 Hyper tests with
+the selected h2 pin. The tests hold a native response across canceled and
+waiting sends and check that GOAWAY wakes an unsent waiter while the accepted
+body remains readable.

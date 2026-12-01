@@ -51,7 +51,6 @@ impl CloseReason {
     }
 }
 
-
 ///// An mpsc channel is used to help notify the `Connection` task when *all*
 ///// other handles to it have been dropped, so that it can shutdown.
 type ConnDropRef = mpsc::Sender<Infallible>;
@@ -127,7 +126,9 @@ impl Default for Config {
 
 fn new_builder(config: &Config) -> Builder {
     let mut builder = Builder::default();
-    if let Some(capture) = &config.received_go_away { builder.received_go_away(capture.clone()); }
+    if let Some(capture) = &config.received_go_away {
+        builder.received_go_away(capture.clone());
+    }
     builder
         .discard_informational_responses(config.discard_informational_responses)
         .initial_max_send_streams(config.initial_max_send_streams)
@@ -444,6 +445,7 @@ where
     body_tx: SendStream<SendBuf<B::Data>>,
     body: B,
     cb: Callback<Request<B>, Response<IncomingBody>>,
+    submission: Option<h2::client::SubmissionSlot>,
 }
 
 impl<B: Body> Unpin for FutCtx<B> {}
@@ -494,6 +496,7 @@ pin_project! {
         #[pin]
         ping: Option<Recorder>,
         cancel_rx: Option<oneshot::Receiver<()>>,
+        _submission: Option<h2::client::SubmissionSlot>,
     }
 }
 
@@ -577,6 +580,7 @@ where
                             conn_drop_ref: Some(conn_drop_ref),
                             ping: Some(ping),
                             cancel_rx: Some(cancel_rx),
+                            _submission: f.submission.clone(),
                         };
                         // Clear send task
                         self.executor
@@ -598,6 +602,7 @@ where
                     send_stream: Some(send_stream),
                     exec: self.executor.clone(),
                     cancel_tx: Some(cancel_tx),
+                    _submission: f.submission,
                 },
                 call_back: Some(f.cb),
             },
@@ -618,6 +623,7 @@ pin_project! {
         send_stream: Option<Option<SendStream<SendBuf<<B as Body>::Data>>>>,
         exec: E,
         cancel_tx: Option<oneshot::Sender<()>>,
+        _submission: Option<h2::client::SubmissionSlot>,
     }
 }
 
@@ -776,6 +782,10 @@ where
                         req.extensions_mut().insert(protocol.into_inner());
                     }
 
+                    let submission = req
+                        .extensions()
+                        .get::<h2::client::SubmissionSlot>()
+                        .cloned();
                     let (fut, body_tx) = match self.h2_tx.send_request(req, !is_connect && eos) {
                         Ok(ok) => ok,
                         Err(err) => {
@@ -795,6 +805,7 @@ where
                         body_tx,
                         body,
                         cb,
+                        submission,
                     };
 
                     #[cfg(test)]
