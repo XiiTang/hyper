@@ -2265,6 +2265,7 @@ mod tests {
                         req_method: &mut Some(Method::GET),
                         h1_parser_config: Default::default(),
                         h1_max_headers: None,
+                        h1_max_header_size: None,
                         preserve_header_case: false,
                         #[cfg(feature = "ffi")]
                         preserve_header_order: false,
