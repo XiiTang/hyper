@@ -100,6 +100,16 @@ second polls the dispatcher itself, with `initial_max_send_streams(1)`.
 Without the change they fail (exit 101) with `GoAway(NO_ERROR, Remote)` and
 `DispatchGone`; with it they pass (exit 0).
 
+Release 1.13.0 (#4275, `dea9acb5`) answers a request still parked in
+`fut_ctx` when readiness fails: canceled for a graceful GOAWAY, otherwise the
+h2 reason or canceled. This patch keeps piping that request, so it takes its
+own stream's result instead. Its release regression
+`conn::h2_pending_open_fails_with_connection_error_on_close` keeps the
+assertion that the parked request is not a user (`DispatchGone`) error. The
+peer drops the connection without GOAWAY, so the stream's own result is the
+socket's receive EOF, `io::ErrorKind::UnexpectedEof` from h2; the test
+asserts that kind in place of the release's canceled answer.
+
 ## Successful-drain GOAWAY capture (Boundless W5d / #287)
 
 A received GOAWAY can finish the native connection successfully and never enter
