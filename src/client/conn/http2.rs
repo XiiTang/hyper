@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 use crate::rt::{Read, Write};
 use futures_core::ready;
@@ -20,15 +21,21 @@ use crate::proto;
 use crate::rt::bounds::Http2ClientConnExec;
 use crate::rt::Timer;
 
+type RequestDispatch<B> = dispatch::UnboundedSender<Request<B>, Response<IncomingBody>>;
+
 /// The sender side of an established connection.
 pub struct SendRequest<B> {
-    dispatch: dispatch::UnboundedSender<Request<B>, Response<IncomingBody>>,
+    close_reason: proto::h2::client::CloseReason,
+    dispatch: RequestDispatch<B>,
+    submissions: Option<Arc<Semaphore>>,
 }
 
 impl<B> Clone for SendRequest<B> {
     fn clone(&self) -> SendRequest<B> {
         SendRequest {
+            close_reason: self.close_reason.clone(),
             dispatch: self.dispatch.clone(),
+            submissions: self.submissions.clone(),
         }
     }
 }
@@ -55,6 +62,16 @@ where
     B::Error: Into<Box<dyn Error + Send + Sync>>,
 {
     inner: (PhantomData<T>, proto::h2::ClientTask<B, E, T>),
+    submissions: Option<CloseSubmissions>,
+    go_away: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
+}
+
+struct CloseSubmissions(Arc<Semaphore>);
+
+impl Drop for CloseSubmissions {
+    fn drop(&mut self) {
+        self.0.close();
+    }
 }
 
 /// A builder to configure an HTTP connection.
@@ -68,6 +85,7 @@ pub struct Builder<Ex> {
     pub(super) exec: Ex,
     pub(super) timer: Time,
     h2_builder: proto::h2::client::Config,
+    max_submissions: Option<usize>,
 }
 
 /// Returns a handshake future over some IO.
@@ -100,7 +118,7 @@ impl<B> SendRequest<B> {
     /// If the associated connection is closed, this returns an Error.
     pub fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<crate::Result<()>> {
         if self.is_closed() {
-            Poll::Ready(Err(crate::Error::new_closed()))
+            Poll::Ready(Err(self.closed_error()))
         } else {
             Poll::Ready(Ok(()))
         }
@@ -129,6 +147,12 @@ impl<B> SendRequest<B> {
     /// Checks if the connection side has been closed.
     pub fn is_closed(&self) -> bool {
         self.dispatch.is_closed()
+    }
+
+    fn closed_error(&self) -> crate::Error {
+        self.close_reason
+            .error()
+            .map_or_else(crate::Error::new_closed, crate::Error::new_h2)
     }
 }
 
@@ -162,22 +186,15 @@ where
         &mut self,
         req: Request<B>,
     ) -> impl Future<Output = crate::Result<Response<IncomingBody>>> {
-        let sent = self.dispatch.send(req);
-
+        let queued = self.submit(req, RequestDispatch::send);
         async move {
-            match sent {
-                Ok(rx) => match rx.await {
-                    Ok(Ok(resp)) => Ok(resp),
-                    Ok(Err(err)) => Err(err),
-                    // this is definite bug if it happens, but it shouldn't happen!
-                    Err(_canceled) => unreachable!("dispatch dropped without returning error"),
-                },
-                Err(_req) => {
-                    debug!("connection was not ready");
-
-                    Err(crate::Error::new_canceled().with("connection was not ready"))
-                }
-            }
+            let mut response = queued
+                .await
+                .map_err(TrySendError::into_error)?
+                .await
+                .map_err(|_| crate::Error::new_user_dispatch_gone())??;
+            response.body_mut().returned();
+            Ok(response)
         }
     }
 
@@ -189,28 +206,61 @@ where
     ///
     /// If there was an error before trying to serialize the request to the
     /// connection, the message will be returned as part of this error.
-    #[allow(clippy::result_large_err)]
     pub fn try_send_request(
         &mut self,
         req: Request<B>,
     ) -> impl Future<Output = Result<Response<IncomingBody>, TrySendError<Request<B>>>> {
-        let sent = self.dispatch.try_send(req);
+        let queued = self.submit(req, RequestDispatch::try_send);
         async move {
-            match sent {
-                Ok(rx) => match rx.await {
-                    Ok(Ok(res)) => Ok(res),
-                    Ok(Err(err)) => Err(err),
-                    // this is definite bug if it happens, but it shouldn't happen!
-                    Err(_) => unreachable!("dispatch dropped without returning error"),
-                },
-                Err(req) => {
-                    debug!("connection was not ready");
-                    let error = crate::Error::new_canceled().with("connection was not ready");
-                    Err(TrySendError {
-                        error,
+            let mut response = queued
+                .await?
+                .await
+                .map_err(|_| TrySendError {
+                    error: crate::Error::new_user_dispatch_gone(),
+                    message: None,
+                })??;
+            response.body_mut().returned();
+            Ok(response)
+        }
+    }
+
+    fn submit<T>(
+        &mut self,
+        req: Request<B>,
+        enqueue: impl FnOnce(&mut RequestDispatch<B>, Request<B>) -> Result<T, Request<B>>,
+    ) -> impl Future<Output = Result<T, TrySendError<Request<B>>>> {
+        let (sent, waiting) = match &self.submissions {
+            Some(slots) => (None, Some((self.clone(), slots.clone(), req, enqueue))),
+            None => (Some(enqueue(&mut self.dispatch, req)), None),
+        };
+        async move {
+            match waiting {
+                Some((mut sender, slots, mut req, enqueue)) => {
+                    let permit = match slots.acquire_owned().await {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            return Err(TrySendError {
+                                error: sender.closed_error(),
+                                message: Some(req),
+                            });
+                        }
+                    };
+                    req.extensions_mut()
+                        .insert(h2::client::SubmissionSlot(Arc::new(permit)));
+                    enqueue(&mut sender.dispatch, req).map_err(|req| TrySendError {
+                        error: sender.closed_error(),
                         message: Some(req),
                     })
                 }
+                None => sent
+                    .expect("unlimited submission is enqueued eagerly")
+                    .map_err(|req| {
+                        debug!("connection was not ready");
+                        TrySendError {
+                            error: crate::Error::new_canceled().with("connection was not ready"),
+                            message: Some(req),
+                        }
+                    }),
             }
         }
     }
@@ -290,7 +340,16 @@ where
     type Output = crate::Result<()>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match ready!(Pin::new(&mut self.inner.1).poll(cx))? {
+        // GOAWAY can stop submissions while accepted sibling streams still
+        // hold their permits. Wake the dispatcher so it remembers the h2 error.
+        if let Some(wait) = &mut self.go_away {
+            if wait.as_mut().poll(cx).is_ready() {
+                self.go_away = None;
+            }
+        }
+        let result = ready!(Pin::new(&mut self.inner.1).poll(cx));
+        drop(self.submissions.take());
+        match result? {
             proto::Dispatched::Shutdown => Poll::Ready(Ok(())),
             #[cfg(feature = "http1")]
             proto::Dispatched::Upgrade(_pending) => unreachable!("http2 cannot upgrade"),
@@ -311,12 +370,37 @@ where
             exec,
             timer: Time::Empty,
             h2_builder: proto::h2::client::Config::default(),
+            max_submissions: None,
         }
     }
 
     /// Returns the executor this builder was created with.
     pub fn executor(&self) -> &Ex {
         &self.exec
+    }
+
+    /// Retain the first accepted peer GOAWAY even when this connection drains Ok.
+    /// Panics if a capture has already been configured.
+    pub fn received_go_away(&mut self, capture: h2::GoAwayCapture) -> &mut Self {
+        assert!(
+            self.h2_builder.received_go_away.is_none(),
+            "configure GOAWAY capture once"
+        );
+        self.h2_builder.received_go_away = Some(capture);
+        self
+    }
+
+    /// Bounds enqueued and live native requests per physical connection.
+    ///
+    /// When selected, a send waits for a slot in its returned future.
+    /// The default keeps eager dispatch.
+    ///
+    /// # Panics
+    /// The limit must be positive and at most `Semaphore::MAX_PERMITS`.
+    pub fn max_submissions(&mut self, max: usize) -> &mut Self {
+        assert!(max > 0 && max <= Semaphore::MAX_PERMITS);
+        self.max_submissions = Some(max);
+        self
     }
 
     /// Provide a timer to execute background HTTP2 tasks.
@@ -395,6 +479,13 @@ where
     /// Default is currently 16KB, but can change.
     pub fn max_frame_size(&mut self, sz: impl Into<Option<u32>>) -> &mut Self {
         self.h2_builder.max_frame_size = sz.into();
+        self
+    }
+
+    /// Discards validated informational responses before the HTTP/2 stream
+    /// queues them. The default preserves the underlying client's behavior.
+    pub fn discard_informational_responses(&mut self, discard: bool) -> &mut Self {
+        self.h2_builder.discard_informational_responses = discard;
         self
     }
 
@@ -579,20 +670,44 @@ where
         B::Error: Into<Box<dyn Error + Send + Sync>>,
         Ex: Http2ClientConnExec<B, T> + Unpin,
     {
-        let opts = self.clone();
+        let mut opts = self.clone();
 
         async move {
             trace!("client handshake HTTP/2");
 
             let (tx, rx) = dispatch::channel();
-            let h2 = proto::h2::client::handshake(io, rx, &opts.h2_builder, opts.exec, opts.timer)
-                .await?;
+            let close_reason = proto::h2::client::CloseReason::default();
+            let submissions = opts
+                .max_submissions
+                .map(|max| Arc::new(Semaphore::new(max)));
+            let go_away = submissions.as_ref().map(|_| {
+                let capture = opts
+                    .h2_builder
+                    .received_go_away
+                    .get_or_insert_with(Default::default)
+                    .clone();
+                Box::pin(async move { capture.wait().await })
+                    as Pin<Box<dyn Future<Output = ()> + Send>>
+            });
+            let h2 = proto::h2::client::handshake(
+                io,
+                rx,
+                &opts.h2_builder,
+                opts.exec,
+                opts.timer,
+                close_reason.clone(),
+            )
+            .await?;
             Ok((
                 SendRequest {
+                    close_reason,
                     dispatch: tx.unbound(),
+                    submissions: submissions.clone(),
                 },
                 Connection {
                     inner: (PhantomData, h2),
+                    submissions: submissions.map(CloseSubmissions),
+                    go_away,
                 },
             ))
         }

@@ -57,11 +57,11 @@ pub use h1_reason_phrase::ReasonPhrase;
 #[cfg(all(feature = "http1", feature = "client"))]
 mod informational;
 #[cfg(all(feature = "http1", feature = "client"))]
-pub use informational::on_informational;
-#[cfg(all(feature = "http1", feature = "client"))]
 pub(crate) use informational::OnInformational;
+#[cfg(all(feature = "http1", feature = "client"))]
+pub use informational::on_informational;
 #[cfg(all(feature = "http1", feature = "client", feature = "ffi"))]
-pub(crate) use informational::{on_informational_raw, OnInformationalCallback};
+pub(crate) use informational::{OnInformationalCallback, on_informational_raw};
 
 #[cfg(feature = "http2")]
 /// Extension type representing the `:protocol` pseudo-header in HTTP/2.
@@ -261,3 +261,37 @@ impl OriginalHeaderOrder {
         self.entry_order.iter()
     }
 }
+
+/// A request-scoped check run after client admission, before dispatching its head.
+/// It is not retained for responses, bodies, or subsequent requests.
+#[cfg(feature = "client")]
+#[derive(Clone)]
+pub struct RequestGuard(
+    std::sync::Arc<dyn Fn() -> Result<(), Box<dyn std::error::Error + Send + Sync>> + Send + Sync>,
+);
+#[cfg(feature = "client")]
+impl RequestGuard {
+    /// Construct a check whose error is returned without dispatching the request.
+    pub fn new<F, E>(check: F) -> Self
+    where
+        F: Fn() -> Result<(), E> + Send + Sync + 'static,
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        Self(std::sync::Arc::new(move || check().map_err(Into::into)))
+    }
+    /// Check permission at the operation's dispatch boundary.
+    pub fn check(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        (self.0)()
+    }
+}
+#[cfg(feature = "client")]
+impl std::fmt::Debug for RequestGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RequestGuard")
+    }
+}
+
+/// Permit valid trailers discovered after the response head, for streaming proxies.
+/// HTTP/1 framing and the client TE capability are still enforced.
+#[derive(Clone, Copy, Debug)]
+pub struct LateTrailers;
