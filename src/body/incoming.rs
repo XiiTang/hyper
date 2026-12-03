@@ -286,8 +286,7 @@ impl Body for Incoming {
             Kind::H2 {
                 recv: h2,
                 content_length: _,
-                data_done: _,
-                ping: _,
+                ..
             } => h2.is_end_stream(),
             #[cfg(feature = "ffi")]
             Kind::Ffi(..) => false,
@@ -317,9 +316,7 @@ impl Body for Incoming {
             #[cfg(all(feature = "http2", any(feature = "client", feature = "server")))]
             Kind::H2 {
                 content_length,
-                data_done: _,
-                ping: _,
-                recv: _,
+                ..
             } => opt_len(content_length),
             #[cfg(feature = "ffi")]
             Kind::Ffi(..) => SizeHint::default(),
