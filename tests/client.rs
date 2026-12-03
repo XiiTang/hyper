@@ -3220,16 +3220,17 @@ mod conn {
 
         // The first request stays open on the server, the second parks.
         // Both fail once the connection closes; the parked one must not
-        // come back as a user (DispatchGone) error.
+        // come back as a user (DispatchGone) error. It was handed to h2, so
+        // it takes its own stream's result: the receive EOF of the socket.
         let err = res2.await.unwrap().expect_err("parked request must fail");
         assert!(
             !err.is_user(),
             "parked request failed with a user error instead of a connection error: {err:?}"
         );
-        assert!(
-            err.is_canceled(),
-            "parked request should fail as canceled when the connection closes: {err:?}"
-        );
+        let io = std::error::Error::source(&err)
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .unwrap_or_else(|| panic!("parked request should keep its stream's EOF: {err:?}"));
+        assert_eq!(io.kind(), std::io::ErrorKind::UnexpectedEof, "{err:?}");
         let _ = res1.await;
     }
 
