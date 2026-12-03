@@ -252,6 +252,7 @@ where
                     match body.poll_ready(cx) {
                         Poll::Ready(Ok(())) => (),
                         Poll::Pending => {
+                            self.conn.pause_observed_body();
                             self.body_tx.set(body);
                             return Poll::Pending;
                         }
@@ -332,8 +333,10 @@ where
                 let body = match body_len {
                     DecodedLength::ZERO => IncomingBody::empty(),
                     other => {
-                        let (tx, rx) =
-                            IncomingBody::new_channel(other, wants.contains(Wants::EXPECT));
+                        let (tx, rx) = IncomingBody::new_channel(
+                            other,
+                            wants.contains(Wants::EXPECT) || self.conn.observes_body(),
+                        );
                         self.body_tx.set(tx);
                         rx
                     }
@@ -703,6 +706,15 @@ cfg_client! {
                             Poll::Ready(None)
                         }
                         Poll::Pending => {
+                            if let Some(guard) = req.extensions().get::<crate::ext::RequestGuard>() {
+                                if let Err(error) = guard.check() {
+                                    cb.send(Err(TrySendError {
+                                        error: crate::Error::new_user_body(error),
+                                        message: None,
+                                    }));
+                                    return Poll::Ready(None);
+                                }
+                            }
                             let (parts, body) = req.into_parts();
                             let head = RequestHead {
                                 version: parts.version,

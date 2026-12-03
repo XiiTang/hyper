@@ -14,7 +14,7 @@ use http::uri::PathAndQuery;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
-use hyper::{Method, Request, StatusCode, Uri, Version};
+use hyper::{Method, Request, Response, StatusCode, Uri, Version};
 
 use bytes::Bytes;
 use futures_channel::oneshot;
@@ -3565,6 +3565,194 @@ mod conn {
         assert!(got_rst, "server should receive RST_STREAM");
     }
 
+    // Once the response headers arrived, dropping the response body before it
+    // ends cancels a request body still waiting for flow-control capacity.
+    #[tokio::test]
+    async fn h2_pipe_task_cancelled_on_response_body_drop() {
+        let (client_io, server_io, _) = setup_duplex_test_server();
+        let (rst_tx, rst_rx) = oneshot::channel::<bool>();
+
+        tokio::spawn(async move {
+            let mut builder = h2::server::Builder::new();
+            builder.initial_window_size(0);
+            let mut h2 = builder.handshake::<_, Bytes>(server_io).await.unwrap();
+            let (req, mut respond) = h2.accept().await.unwrap().unwrap();
+            tokio::spawn(async move {
+                let _ = poll_fn(|cx| h2.poll_closed(cx)).await;
+            });
+            // Headers, and a body that has not ended.
+            let _send = respond
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+
+            let mut body = req.into_body();
+            let got_rst = tokio::time::timeout(Duration::from_secs(2), body.data())
+                .await
+                .map_or(false, |frame| matches!(frame, Some(Err(_)) | None));
+            let _ = rst_tx.send(got_rst);
+        });
+
+        let io = TokioIo::new(client_io);
+        let (mut client, conn) = conn::http2::Builder::new(TokioExecutor)
+            .handshake(io)
+            .await
+            .expect("http handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::post("http://localhost/")
+            .body(Full::new(Bytes::from(vec![b'x'; 50])))
+            .unwrap();
+        let res = client.send_request(req).await.expect("response headers");
+        drop(res);
+
+        let got_rst = rst_rx.await.expect("server task should complete");
+        assert!(got_rst, "server should receive RST_STREAM");
+    }
+
+    // A response that its caller left before the response future returned it
+    // was never anyone's: dropping it resets a request body still waiting for
+    // flow-control capacity, even when the response has already ended. The
+    // caller leaves in both places a ready response can be abandoned: before
+    // the send task delivers it, and after delivery but before the response
+    // future returns it.
+    #[tokio::test]
+    async fn h2_pipe_task_cancelled_when_response_is_never_returned() {
+        use std::future::Future;
+        use std::sync::{Arc, Mutex};
+
+        type Held = Pin<Box<dyn Future<Output = ()> + Send>>;
+        /// Holds the request's send and pipe tasks while `held` is set, so the
+        /// test decides when they first run; the connection task was
+        /// submitted before.
+        #[derive(Clone)]
+        struct HeldExecutor {
+            held: Arc<Mutex<Option<Vec<Held>>>>,
+            finished: Arc<tokio::sync::Semaphore>,
+        }
+        impl HeldExecutor {
+            fn new() -> Self {
+                Self {
+                    held: Arc::default(),
+                    finished: Arc::new(tokio::sync::Semaphore::new(0)),
+                }
+            }
+            fn hold(&self) {
+                *self.held.lock().unwrap() = Some(Vec::new());
+            }
+            fn release(&self) {
+                let held = self.held.lock().unwrap().take().unwrap_or_default();
+                for future in held {
+                    self.spawn(future);
+                }
+            }
+            fn spawn(&self, future: Held) {
+                let finished = self.finished.clone();
+                tokio::spawn(async move {
+                    future.await;
+                    finished.add_permits(1);
+                });
+            }
+        }
+        impl<F> hyper::rt::Executor<F> for HeldExecutor
+        where
+            F: Future + Send + 'static,
+            F::Output: Send + 'static,
+        {
+            fn execute(&self, future: F) {
+                let future: Held = Box::pin(async move {
+                    let _ = future.await;
+                });
+                let mut held = self.held.lock().unwrap();
+                match held.as_mut() {
+                    Some(held) => held.push(future),
+                    None => {
+                        drop(held);
+                        self.spawn(future);
+                    }
+                }
+            }
+        }
+
+        for delivered in [false, true] {
+            let (client_io, server_io, _) = setup_duplex_test_server();
+            let (answered_tx, answered_rx) = oneshot::channel::<()>();
+            let (rst_tx, rst_rx) = oneshot::channel::<bool>();
+
+            tokio::spawn(async move {
+                let mut builder = h2::server::Builder::new();
+                builder.initial_window_size(0);
+                let mut h2 = builder.handshake::<_, Bytes>(server_io).await.unwrap();
+                let mut ping_pong = h2.ping_pong().expect("ping pong");
+                let (req, mut respond) = h2.accept().await.unwrap().unwrap();
+                // Keep the connection alive and answer the later sibling.
+                tokio::spawn(async move {
+                    while let Some(Ok((_, mut respond))) = h2.accept().await {
+                        let _ = respond.send_response(http::Response::new(()), true);
+                    }
+                });
+                // A complete response, while the request body has no window.
+                let _send = respond
+                    .send_response(http::Response::new(()), true)
+                    .unwrap();
+                // The client acknowledges the PING after reading the response.
+                ping_pong.ping(h2::Ping::opaque()).await.unwrap();
+                answered_tx.send(()).unwrap();
+
+                let mut body = req.into_body();
+                let got_rst = tokio::time::timeout(Duration::from_secs(2), body.data())
+                    .await
+                    .map_or(false, |frame| match frame {
+                        Some(Err(error)) => error.reason() == Some(h2::Reason::CANCEL),
+                        _ => false,
+                    });
+                let _ = rst_tx.send(got_rst);
+            });
+
+            let executor = HeldExecutor::new();
+            let io = TokioIo::new(client_io);
+            let (mut client, conn) = conn::http2::Builder::new(executor.clone())
+                .handshake(io)
+                .await
+                .expect("http handshake");
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+
+            executor.hold();
+            let req = Request::post("http://localhost/")
+                .body(Full::new(Bytes::from(vec![b'x'; 50])))
+                .unwrap();
+            // The request is dispatched now; its future is never polled.
+            let response = client.send_request(req);
+            answered_rx.await.expect("server answered");
+            if delivered {
+                // The send task hands the response to the waiting future,
+                // which never returns it.
+                executor.release();
+                let _ = executor.finished.acquire().await.unwrap();
+            }
+            drop(response);
+            executor.release();
+
+            let got_rst = rst_rx.await.expect("server task should complete");
+            assert!(
+                got_rst,
+                "server should receive RST_STREAM (delivered: {delivered})"
+            );
+
+            let sibling = Request::get("http://localhost/")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let res = client
+                .send_request(sibling)
+                .await
+                .expect("sibling response");
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+    }
+
     // https://github.com/hyperium/hyper/issues/4003
     //
     // An idle `PipeToSendStream` must not reserve any connection-level flow
@@ -3859,4 +4047,458 @@ where
                 .map(Result::unwrap),
         )
     }
+}
+
+#[tokio::test]
+async fn http2_graceful_goaway_capture_survives_ok() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (io, mut peer) = tokio::io::duplex(4096);
+    let capture = h2::GoAwayCapture::default();
+    let (go, sent) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut preface = [0; 24];
+        peer.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+        loop {
+            let mut head = [0; 9];
+            peer.read_exact(&mut head).await.unwrap();
+            let len = ((head[0] as usize) << 16) | ((head[1] as usize) << 8) | head[2] as usize;
+            let mut payload = vec![0; len];
+            peer.read_exact(&mut payload).await.unwrap();
+            if head[3] == 4 && head[4] == 0 {
+                peer.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await.unwrap();
+            }
+            if head[3] == 1 {
+                assert_eq!(&head[5..], &[0, 0, 0, 1]);
+                break;
+            }
+        }
+        peer.write_all(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88])
+            .await
+            .unwrap();
+        sent.await.unwrap();
+        let mut goaway = vec![0, 0, 15, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        goaway.extend_from_slice(b"\x00\xffdrain");
+        peer.write_all(&goaway).await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut byte = [0; 256];
+        while peer.read(&mut byte).await.unwrap() != 0 {}
+    });
+    let (mut sender, connection) = hyper::client::conn::http2::Builder::new(support::TokioExecutor)
+        .received_go_away(capture.clone())
+        .handshake::<_, http_body_util::Empty<Bytes>>(TokioIo::new(io))
+        .await
+        .unwrap();
+    let drive = tokio::spawn(connection);
+    let response = sender
+        .send_request(
+            Request::builder()
+                .uri("https://example.com/")
+                .body(http_body_util::Empty::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
+    go.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while capture.received().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(sender);
+    tokio::time::timeout(Duration::from_secs(10), drive)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let received = capture.received().unwrap();
+    assert_eq!(received.last_stream_id().as_u32(), 1);
+    assert_eq!(received.reason(), h2::Reason::NO_ERROR);
+    assert_eq!(received.debug_data(), b"\x00\xffdrain");
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn http2_poll_ready_retains_received_goaway() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    for reason in [Some(11u32), Some(0), None] {
+        let (io, mut peer) = tokio::io::duplex(4096);
+        let capture = h2::GoAwayCapture::default();
+        let (go, sent) = oneshot::channel();
+        let (release, finished) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut preface = [0; 24];
+            peer.read_exact(&mut preface).await.unwrap();
+            assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+            peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+            loop {
+                let mut header = [0; 9];
+                peer.read_exact(&mut header).await.unwrap();
+                let len =
+                    ((header[0] as usize) << 16) | ((header[1] as usize) << 8) | header[2] as usize;
+                peer.read_exact(&mut vec![0; len]).await.unwrap();
+                if header[3] == 4 && header[4] == 0 {
+                    peer.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await.unwrap();
+                }
+                if header[3] == 1 {
+                    assert_eq!(&header[5..], &[0, 0, 0, 1]);
+                    break;
+                }
+            }
+            peer.write_all(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88])
+                .await
+                .unwrap();
+            sent.await.unwrap();
+            if let Some(code) = reason {
+                let mut frame = vec![0, 0, 14, 7, 0, 0, 0, 0, 0];
+                frame.extend_from_slice(&1u32.to_be_bytes());
+                frame.extend_from_slice(&code.to_be_bytes());
+                frame.extend_from_slice(b"\0\xffstay");
+                peer.write_all(&frame).await.unwrap();
+            }
+            finished.await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut remaining = Vec::new();
+            peer.read_to_end(&mut remaining).await.unwrap();
+        });
+        let (mut sender, connection) =
+            hyper::client::conn::http2::Builder::new(support::TokioExecutor)
+                .received_go_away(capture.clone())
+                .handshake::<_, http_body_util::Empty<Bytes>>(TokioIo::new(io))
+                .await
+                .unwrap();
+        let mut connection = Box::pin(connection);
+        let mut response = Box::pin(
+            sender.send_request(
+                Request::builder()
+                    .uri("https://example.com/")
+                    .body(http_body_util::Empty::new())
+                    .unwrap(),
+            ),
+        );
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            future::poll_fn(|cx| {
+                assert!(connection.as_mut().poll(cx).is_pending());
+                response.as_mut().poll(cx)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = Box::pin(response.into_body().collect());
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            future::poll_fn(|cx| {
+                assert!(connection.as_mut().poll(cx).is_pending());
+                body.as_mut().poll(cx)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        go.send(()).unwrap();
+        if let Some(code) = reason {
+            // The IO task keeps running while the public Connection is retained unpolled.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while capture.received().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(10), connection)
+                .await
+                .unwrap();
+            assert_eq!(result.is_ok(), code == 0);
+        } else {
+            drop(connection);
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !sender.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let first = future::poll_fn(|cx| sender.poll_ready(cx))
+            .await
+            .unwrap_err();
+        let second = sender.clone().ready().await.unwrap_err();
+        for error in [first, second] {
+            let mut source: &(dyn std::error::Error + 'static) = &error;
+            let mut native = None;
+            loop {
+                if let Some(error) = source.downcast_ref::<h2::Error>() {
+                    native = Some(error);
+                    break;
+                }
+                match source.source() {
+                    Some(next) => source = next,
+                    None => break,
+                }
+            }
+            if let Some(code) = reason {
+                let native = native.expect("readiness retains its actual h2 error");
+                assert!(native.is_go_away() && native.is_remote());
+                assert_eq!(native.last_stream_id().unwrap().as_u32(), 1);
+                assert_eq!(u32::from(native.reason().unwrap()), code);
+                assert_eq!(native.debug_data().unwrap().as_ref(), b"\0\xffstay");
+            } else {
+                assert!(error.is_closed());
+                assert!(native.is_none());
+                assert!(capture.received().is_none());
+            }
+        }
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn canceled_queued_empty_request_keeps_slot_until_dispatch_disposal() {
+    let (io, _peer) = tokio::io::duplex(4096);
+    let (mut client, connection) = hyper::client::conn::http2::Builder::new(support::TokioExecutor)
+        .discard_informational_responses(true)
+        .handshake::<_, http_body_util::Empty<Bytes>>(TokioIo::new(io))
+        .await
+        .unwrap();
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let slot = slots.clone().try_acquire_owned().unwrap();
+    let request = Request::get("http://example.com/")
+        .extension(h2::client::SubmissionSlot(std::sync::Arc::new(slot)))
+        .body(http_body_util::Empty::new())
+        .unwrap();
+    let response = client.try_send_request(request);
+    drop(response);
+    assert_eq!(slots.available_permits(), 0);
+    drop(connection);
+    assert_eq!(slots.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn closing_h2_dispatch_disposes_the_unsent_body_without_polling_its_answer() {
+    use http_body_util::Full;
+    use tokio::sync::oneshot;
+
+    struct DropWitness(Option<oneshot::Sender<()>>);
+    impl AsRef<[u8]> for DropWitness {
+        fn as_ref(&self) -> &[u8] {
+            b"body"
+        }
+    }
+    impl Drop for DropWitness {
+        fn drop(&mut self) {
+            let _ = self.0.take().unwrap().send(());
+        }
+    }
+
+    for capped in [false, true] {
+        let (io, _peer) = tokio::io::duplex(4096);
+        let mut builder = hyper::client::conn::http2::Builder::new(support::TokioExecutor);
+        if capped {
+            builder.max_submissions(2);
+        }
+        let (mut client, connection) = builder.handshake(TokioIo::new(io)).await.unwrap();
+        let request = |dropped| {
+            Request::post("http://example.com/")
+                .body(Full::new(Bytes::from_owner(DropWitness(Some(dropped)))))
+                .unwrap()
+        };
+        let (drop_plain, mut plain_dropped) = oneshot::channel();
+        let (drop_retry, mut retry_dropped) = oneshot::channel();
+        let plain = client.send_request(request(drop_plain));
+        let retry = client.try_send_request(request(drop_retry));
+        tokio::pin!(plain, retry);
+        if capped {
+            // Poll just far enough to submit the two requests to the unpolled driver.
+            future::poll_fn(|cx| {
+                assert!(plain.as_mut().poll(cx).is_pending());
+                assert!(retry.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
+        assert!(matches!(
+            plain_dropped.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(connection);
+        plain_dropped.try_recv().unwrap();
+        assert!(matches!(
+            retry_dropped.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        assert!(plain.await.is_err());
+        let mut refused = retry.await.unwrap_err();
+        drop(
+            refused
+                .take_message()
+                .expect("retry can recover its unsent Body"),
+        );
+        retry_dropped.try_recv().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_full_h2_submission_limit_keeps_the_waiter_out_of_dispatch() {
+    use http_body_util::Empty;
+
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let peer = tokio::spawn(async move {
+        let mut builder = h2::server::Builder::new();
+        builder.max_concurrent_streams(200);
+        let mut connection = builder.handshake::<_, Bytes>(server).await.unwrap();
+        let (_, mut first) = connection.accept().await.unwrap().unwrap();
+        for _ in 0..32 {
+            first
+                .send_informational(Response::builder().status(103).body(()).unwrap())
+                .unwrap();
+        }
+        let _body = first.send_response(Response::new(()), false).unwrap();
+        let (second, mut respond) = connection.accept().await.unwrap().unwrap();
+        assert_eq!(second.uri().path(), "/after");
+        respond.send_response(Response::new(()), true).unwrap();
+        while let Some(request) = connection.accept().await {
+            request.unwrap();
+        }
+    });
+    let (mut sender, connection) = hyper::client::conn::http2::Builder::new(support::TokioExecutor)
+        .max_submissions(1)
+        .discard_informational_responses(true)
+        .handshake(TokioIo::new(client))
+        .await
+        .unwrap();
+    let driver = tokio::spawn(connection);
+    let request = |path| {
+        Request::get(format!("http://fixture.test/{path}"))
+            .body(Empty::<Bytes>::new())
+            .unwrap()
+    };
+    let first = sender.try_send_request(request("first")).await.unwrap();
+    assert_eq!(first.status(), 200);
+
+    let mut clone = sender.clone();
+    let mut cancelled = Box::pin(clone.send_request(request("cancelled")));
+    let mut next = Box::pin(sender.try_send_request(request("after")));
+    std::future::poll_fn(|cx| {
+        assert!(cancelled.as_mut().poll(cx).is_pending());
+        assert!(next.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    assert!(
+        sender.is_ready(),
+        "a healthy shared sender remains reusable"
+    );
+    drop(cancelled);
+    drop(first);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        200,
+    );
+    drop((sender, clone));
+    driver.await.unwrap().unwrap();
+    peer.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_full_h2_submission_limit_wakes_an_unsent_waiter_on_goaway() {
+    use http_body_util::Empty;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client, mut wire) = tokio::io::duplex(4096);
+    let (goaway, send_goaway) = oneshot::channel();
+    let (release, finish) = oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let mut preface = [0; 24];
+        wire.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        wire.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+        loop {
+            let mut head = [0; 9];
+            wire.read_exact(&mut head).await.unwrap();
+            let len = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+            wire.read_exact(&mut vec![0; len]).await.unwrap();
+            if head[3] == 4 && head[4] == 0 {
+                wire.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await.unwrap();
+            }
+            if head[3] == 1 {
+                assert_eq!(&head[5..], &[0, 0, 0, 1]);
+                break;
+            }
+        }
+        // An ordinary final head with the accepted stream still open.
+        wire.write_all(&[0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88])
+            .await
+            .unwrap();
+        send_goaway.await.unwrap();
+        wire.write_all(&[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        finish.await.unwrap();
+        wire.write_all(&[0, 0, 1, 0, 1, 0, 0, 0, 1, b'a'])
+            .await
+            .unwrap();
+        let mut tail = Vec::new();
+        wire.read_to_end(&mut tail).await.unwrap();
+    });
+    let (mut sender, connection) = hyper::client::conn::http2::Builder::new(support::TokioExecutor)
+        .max_submissions(1)
+        .handshake(TokioIo::new(client))
+        .await
+        .unwrap();
+    let driver = tokio::spawn(connection);
+    let request = |path| {
+        Request::get(format!("http://fixture.test/{path}"))
+            .body(Empty::<Bytes>::new())
+            .unwrap()
+    };
+    let first = sender.try_send_request(request("first")).await.unwrap();
+    let mut waiting = Box::pin(sender.try_send_request(request("unsent")));
+    future::poll_fn(|cx| {
+        assert!(waiting.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    goaway.send(()).unwrap();
+    let mut error = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.take_message().unwrap().uri().path(), "/unsent");
+    let error = error.into_error();
+    let native = std::error::Error::source(&error)
+        .unwrap()
+        .downcast_ref::<h2::Error>()
+        .unwrap();
+    assert!(native.is_go_away() && native.is_remote());
+    assert_eq!(native.reason(), Some(h2::Reason::NO_ERROR));
+    assert_eq!(native.last_stream_id().unwrap().as_u32(), 1);
+    release.send(()).unwrap();
+    assert_eq!(first.into_body().collect().await.unwrap().to_bytes(), "a");
+    drop(sender);
+    driver.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), peer)
+        .await
+        .unwrap()
+        .unwrap();
 }
