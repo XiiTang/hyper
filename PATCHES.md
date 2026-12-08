@@ -1,7 +1,8 @@
 # Maintained transport patches
 
-Base release 1.13.0 appends required HTTP/1 Connection tokens to existing
-values. The exact-wire regressions remain in the suite.
+Base release 1.13.1, rebuilt from the 1.13.0 patch set. Release 1.13.0
+appends required HTTP/1 Connection tokens to existing values. The exact-wire
+regressions remain in the suite.
 
 - Retain upstream history and the existing half-close and buffered-flush fixes.
 - `ext::RequestGuard` carries a caller-owned, per-request authorization check.
@@ -313,7 +314,17 @@ still reports a confirmed framing boundary. Configurations without the observer
 retain the original read and flush behavior. The observer implements no timer
 or response policy.
 
-The v1.13.0 upstream source has no equivalent parser or flush observer. The
+Release 1.13.1 (`84e063d6`) queues an automatic `100 Continue` behind a
+response body that is still buffered, instead of writing it into the headers
+buffer ahead of that body. The observer marks the interim head pending in both
+places it can be queued, and the mark clears only at the flush that writes it.
+`observed_continue_behind_a_queued_body_waits_for_its_flush` queues the
+interim head behind a response body and checks that the waiting upload is a
+pause before that flush and a decoder wait after it. Upstream's
+`conn_writes_continue_after_queued_response_body` and
+`conn_buffers_continue_in_headers_when_queue_is_empty` keep the write order.
+
+The v1.13.1 upstream source has no equivalent parser or flush observer. The
 Boundless integration consumes these observations in its native HTTP listener.
 The Linux focused witness
 `proto::h1::conn::tests::observed_upload_stop_leaves_the_response_writable`
