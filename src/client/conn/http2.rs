@@ -40,6 +40,68 @@ impl<B> Clone for SendRequest<B> {
     }
 }
 
+/// HTTP/2 sender that always decides local admission during submission.
+pub struct EagerSendRequest<B>(SendRequest<B>);
+
+impl<B> Clone for EagerSendRequest<B> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<B> fmt::Debug for EagerSendRequest<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("EagerSendRequest").field(&self.0).finish()
+    }
+}
+
+impl<B: Body + 'static> EagerSendRequest<B> {
+    /// Enqueue now. The owned future has the same response and cancellation
+    /// behavior as [`SendRequest::try_send_request`]. If dispatch returns the
+    /// queued request intact before dequeue, it invokes the optional hook once
+    /// before publishing the error, even if the future has been dropped.
+    /// The hook must not block or panic.
+    ///
+    /// # Errors
+    /// Immediate refusal returns the request without invoking the hook.
+    // Like HTTP/1, return the original request inline without allocating on refusal.
+    #[allow(clippy::result_large_err)]
+    pub fn try_send_request(
+        &mut self,
+        req: Request<B>,
+        intact: Option<&Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<
+        impl Future<Output = Result<Response<IncomingBody>, TrySendError<Request<B>>>>,
+        TrySendError<Request<B>>,
+    > {
+        let queued = self
+            .0
+            .dispatch
+            .try_send_with_return(req, intact)
+            .map_err(not_ready)?;
+        Ok(retry_response(queued))
+    }
+}
+
+fn not_ready<B>(req: Request<B>) -> TrySendError<Request<B>> {
+    debug!("connection was not ready");
+    TrySendError {
+        error: crate::Error::new_canceled().with("connection was not ready"),
+        message: Some(req),
+    }
+}
+
+async fn retry_response<B>(
+    queued: dispatch::RetryPromise<Request<B>, Response<IncomingBody>>,
+) -> Result<Response<IncomingBody>, TrySendError<Request<B>>> {
+    let mut response = queued.await.map_err(|_closed| TrySendError {
+        error: crate::Error::new_user_dispatch_gone(),
+        message: None,
+    })??;
+    response.body_mut().returned();
+    Ok(response)
+}
+
 /// A future that processes all HTTP state for the IO object.
 ///
 /// In most cases, this should just be spawned into an executor, so that it
@@ -113,6 +175,11 @@ where
 // ===== impl SendRequest
 
 impl<B> SendRequest<B> {
+    /// Construct an eager sender only for a connection without a submission limit.
+    pub fn into_eager(self) -> Option<EagerSendRequest<B>> {
+        self.submissions.is_none().then_some(EagerSendRequest(self))
+    }
+
     /// Polls to determine whether this sender can be used yet for a request.
     ///
     /// If the associated connection is closed, this returns an Error.
@@ -211,17 +278,7 @@ where
         req: Request<B>,
     ) -> impl Future<Output = Result<Response<IncomingBody>, TrySendError<Request<B>>>> {
         let queued = self.submit(req, RequestDispatch::try_send);
-        async move {
-            let mut response = queued
-                .await?
-                .await
-                .map_err(|_| TrySendError {
-                    error: crate::Error::new_user_dispatch_gone(),
-                    message: None,
-                })??;
-            response.body_mut().returned();
-            Ok(response)
-        }
+        async move { retry_response(queued.await?).await }
     }
 
     fn submit<T>(
@@ -254,13 +311,7 @@ where
                 }
                 None => sent
                     .expect("unlimited submission is enqueued eagerly")
-                    .map_err(|req| {
-                        debug!("connection was not ready");
-                        TrySendError {
-                            error: crate::Error::new_canceled().with("connection was not ready"),
-                            message: Some(req),
-                        }
-                    }),
+                    .map_err(not_ready),
             }
         }
     }

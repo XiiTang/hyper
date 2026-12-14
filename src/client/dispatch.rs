@@ -92,7 +92,7 @@ impl<T, U> Sender<T, U> {
         }
         let (tx, rx) = oneshot::channel();
         self.inner
-            .send(Envelope(Some((val, Callback::Retry(Some(tx))))))
+            .send(Envelope::new((val, Callback::Retry(Some(tx)))))
             .map(move |()| rx)
             .map_err(|mut e| (e.0).0.take().expect("envelope not dropped").0)
     }
@@ -104,7 +104,7 @@ impl<T, U> Sender<T, U> {
         }
         let (tx, rx) = oneshot::channel();
         self.inner
-            .send(Envelope(Some((val, Callback::NoRetry(Some(tx))))))
+            .send(Envelope::new((val, Callback::NoRetry(Some(tx)))))
             .map(move |()| rx)
             .map_err(|mut e| (e.0).0.take().expect("envelope not dropped").0)
     }
@@ -129,9 +129,19 @@ impl<T, U> UnboundedSender<T, U> {
     }
 
     pub(crate) fn try_send(&mut self, val: T) -> Result<RetryPromise<T, U>, T> {
+        self.try_send_with_return(val, None)
+    }
+
+    pub(crate) fn try_send_with_return(
+        &mut self,
+        val: T,
+        intact: Option<&IntactReturn>,
+    ) -> Result<RetryPromise<T, U>, T> {
         let (tx, rx) = oneshot::channel();
+        let mut envelope = Envelope::new((val, Callback::Retry(Some(tx))));
+        envelope.1 = intact.cloned();
         self.inner
-            .send(Envelope(Some((val, Callback::Retry(Some(tx))))))
+            .send(envelope)
             .map(move |()| rx)
             .map_err(|mut e| (e.0).0.take().expect("envelope not dropped").0)
     }
@@ -139,7 +149,7 @@ impl<T, U> UnboundedSender<T, U> {
     pub(crate) fn send(&mut self, val: T) -> Result<Promise<U>, T> {
         let (tx, rx) = oneshot::channel();
         self.inner
-            .send(Envelope(Some((val, Callback::NoRetry(Some(tx))))))
+            .send(Envelope::new((val, Callback::NoRetry(Some(tx)))))
             .map(move |()| rx)
             .map_err(|mut e| (e.0).0.take().expect("envelope not dropped").0)
     }
@@ -210,11 +220,31 @@ impl<T, U> Drop for Receiver<T, U> {
     }
 }
 
-struct Envelope<T, U>(Option<(T, Callback<T, U>)>);
+#[cfg(feature = "http2")]
+pub(crate) type IntactReturn = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+struct Envelope<T, U>(
+    Option<(T, Callback<T, U>)>,
+    #[cfg(feature = "http2")] Option<IntactReturn>,
+);
+
+impl<T, U> Envelope<T, U> {
+    fn new(pair: (T, Callback<T, U>)) -> Self {
+        Self(
+            Some(pair),
+            #[cfg(feature = "http2")]
+            None,
+        )
+    }
+}
 
 impl<T, U> Drop for Envelope<T, U> {
     fn drop(&mut self) {
         if let Some((val, cb)) = self.0.take() {
+            #[cfg(feature = "http2")]
+            if let Some(intact) = self.1.take() {
+                intact();
+            }
             cb.send(Err(TrySendError {
                 error: crate::Error::new_canceled().with("connection closed"),
                 message: Some(val),
@@ -393,12 +423,44 @@ mod tests {
         assert!(failure.message().is_none());
 
         let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), TrySendError<()>>>();
-        drop(Envelope(Some(((), Callback::Retry(Some(tx))))));
+        drop(Envelope::new(((), Callback::Retry(Some(tx)))));
         let cancellation = rx.await.unwrap().unwrap_err();
         assert!(cancellation.error().is_canceled());
         assert!(!cancellation.error().is_dispatch_gone());
         assert!(cancellation.message().is_some());
         assert!(!crate::Error::new_closed().is_dispatch_gone());
+    }
+
+    #[cfg(feature = "http2")]
+    #[tokio::test]
+    async fn eager_return_precedes_publication_and_dequeue_disarms_it() {
+        use std::sync::{Arc, Mutex};
+        let (tx, mut rx) = channel::<u32, ()>();
+        let mut tx = tx.unbound();
+        let answer = Arc::new(Mutex::new(None::<super::RetryPromise<u32, ()>>));
+        let check = answer.clone();
+        let hook: super::IntactReturn = Arc::new(move || {
+            assert!(matches!(
+                check.lock().unwrap().as_mut().unwrap().try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+        });
+        let first = tx.try_send_with_return(1, Some(&hook)).unwrap();
+        let (_, callback) = (&mut rx).await.unwrap();
+        drop(callback);
+        assert!(first.await.unwrap().unwrap_err().error().is_dispatch_gone());
+
+        *answer.lock().unwrap() = Some(tx.try_send_with_return(2, Some(&hook)).unwrap());
+        std::future::poll_fn(|cx| rx.poll_close(cx)).await;
+        let mut failure = answer
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .try_recv()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(failure.take_message(), Some(2));
     }
 
     #[cfg(feature = "nightly")]

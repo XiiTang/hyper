@@ -379,3 +379,19 @@ checks the two callbacks with and without the cap.
 On Windows, pool run `rt-d783f80aa82c4a24957b152131b8f2f0` passed all 194
 selected Hyper library and client tests at `db6296bb`, including the disposal
 regression, with the selected h2 pin.
+
+## Eager HTTP/2 admission and intact return
+
+Boundless `src/protocols/grpc/endpoints.rs` and `grpc/transport.rs` need
+immediate refusal and undelivered upload custody even with a parked response.
+Upstream returns a future for both admission outcomes. `into_eager` requires
+unlimited submission. Immediate failure gives the original request back
+synchronously without running the hook. If an accepted envelope is drained or
+dropped intact, its optional hook runs before the existing retry callback,
+including after response cancellation. Dequeue disarms the hook. Existing
+HTTP/1 and HTTP/2 submission, cancellation, returned-body accounting, retry
+classification, timeouts and connection shutdown behavior are preserved.
+
+The `eager_` tests in `src/client/dispatch.rs` and `tests/client.rs` cover
+limited-mode exclusion, immediate refusal, parked and dropped responses,
+closure before dequeue and dispatch loss after dequeue.

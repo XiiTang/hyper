@@ -4503,3 +4503,55 @@ async fn a_full_h2_submission_limit_wakes_an_unsent_waiter_on_goaway() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test]
+async fn eager_h2_rejects_limited_mode_and_returns_intact_only_before_dequeue() {
+    use http_body_util::Empty;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let request = || {
+        Request::get("http://example.com/")
+            .body(Empty::<Bytes>::new())
+            .unwrap()
+    };
+    let (io, _peer) = tokio::io::duplex(4096);
+    let (limited, _driver) = hyper::client::conn::http2::Builder::new(support::TokioExecutor)
+        .max_submissions(1)
+        .handshake::<_, Empty<Bytes>>(TokioIo::new(io))
+        .await
+        .unwrap();
+    assert!(limited.into_eager().is_none());
+
+    let (io, _peer) = tokio::io::duplex(4096);
+    let (client, driver) = hyper::client::conn::http2::Builder::new(support::TokioExecutor)
+        .handshake(TokioIo::new(io))
+        .await
+        .unwrap();
+    let mut client = client.into_eager().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    let parked = client.try_send_request(request(), Some(&hook)).unwrap();
+    drop(client.try_send_request(request(), Some(&hook)).unwrap());
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    drop(driver);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    let mut refused = client
+        .try_send_request(request(), Some(&hook))
+        .err()
+        .unwrap();
+    assert!(refused.error().is_canceled());
+    assert_eq!(refused.take_message().unwrap().uri(), "http://example.com/");
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    drop(client);
+    let mut returned = parked.await.unwrap_err();
+    assert!(returned.error().is_canceled());
+    assert_eq!(
+        returned.take_message().unwrap().uri(),
+        "http://example.com/"
+    );
+}
