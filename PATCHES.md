@@ -4,7 +4,20 @@ Base release 1.13.1, rebuilt from the 1.13.0 patch set. Release 1.13.0
 appends required HTTP/1 Connection tokens to existing values. The exact-wire
 regressions remain in the suite.
 
-- Retain upstream history and the existing half-close and buffered-flush fixes.
+- Retain the buffered-flush fix.
+- Boundless business HTTP listeners enable half-close in
+  `src/execution/native/transport.rs`. Upstream 1.13.1 skips mid-message
+  reads in this mode. With an empty read buffer we read to detect a reset
+  and release a pending offer. FIN still allows a delayed answer. See
+  `disconnect_before_take_releases_the_offer_capacity` and
+  `business_http_half_close_keeps_a_delayed_response_deliverable` in Boundless.
+  Because FIN can now close reading before output drains, HTTP/1 server
+  dispatch waits for a successful flush before granting an upgrade.
+  This preserves upstream write failure propagation and lets Boundless
+  use successful handoff as proof of a completed CONNECT response.
+  The two half-close tests in `tests/h1_shutdown_while_buffered.rs` cover
+  drain and write failure for CONNECT and 101. Cancellation and timeouts
+  still drop the pending connection through the caller's existing waits.
 - `ext::RequestGuard` carries a caller-owned, per-request authorization check.
   The HTTP/1 and HTTP/2 client dispatchers run it after connection/readiness
   waits and before handing request headers to the protocol encoder. Rejection

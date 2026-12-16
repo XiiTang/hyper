@@ -193,6 +193,16 @@ where
             let write_ready = self.poll_write(cx)?.is_ready();
             let flush_ready = self.poll_flush(cx)?.is_ready();
 
+            // A FIN can close reading while the last head closes writing.
+            // Upgraded IO carries the read buffer but loses any pending output.
+            if !flush_ready
+                && T::should_read_first()
+                && self.conn.has_pending_upgrade()
+                && self.is_done()
+            {
+                return Poll::Pending;
+            }
+
             // If we can write more body and the connection is ready, we should
             // write again. If we return `Ready(Ok(())` here, we will yield
             // without a guaranteed wake-up from the write side of the connection.

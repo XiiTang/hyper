@@ -203,3 +203,75 @@ async fn test_no_premature_shutdown_while_buffered() {
         conn_result.ok();
     }
 }
+
+async fn blocked_upgrade(connect: bool, fail: bool) {
+    use futures_util::FutureExt as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut peer, mut server) = tokio::io::duplex(128);
+    // Fill the response direction before submitting a complete request.
+    server.write_all(&[0; 128]).await.unwrap();
+    let request = if connect {
+        "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"
+    } else {
+        "GET / HTTP/1.1\r\nHost: example.test\r\nConnection: upgrade\r\nUpgrade: test\r\n\r\n"
+    };
+    peer.write_all(request.as_bytes()).await.unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let service = service_fn(move |mut req: Request<Incoming>| {
+        tx.send(hyper::upgrade::on(&mut req)).unwrap();
+        let head = if connect {
+            Response::builder().status(200)
+        } else {
+            Response::builder()
+                .status(101)
+                .header("connection", "upgrade")
+                .header("upgrade", "test")
+        };
+        std::future::ready(Ok::<_, std::convert::Infallible>(
+            head.body(Full::new(Bytes::new())).unwrap(),
+        ))
+    });
+    let mut conn = Box::pin(
+        hyper::server::conn::http1::Builder::new()
+            .half_close(true)
+            .serve_connection(TokioIo::new(server), service)
+            .with_upgrades(),
+    );
+    assert!((&mut conn).now_or_never().is_none());
+    let mut upgrade = rx.try_recv().unwrap();
+    peer.shutdown().await.unwrap();
+    assert!((&mut conn).now_or_never().is_none());
+    assert!((&mut upgrade).now_or_never().is_none());
+    if fail {
+        drop(peer);
+        let error = conn.await.unwrap_err();
+        assert!(std::error::Error::source(&error)
+            .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe));
+        assert!(upgrade.await.is_err());
+    } else {
+        peer.read_exact(&mut [0; 128]).await.unwrap();
+        conn.await.unwrap();
+        drop(upgrade.await.unwrap());
+        let mut response = String::new();
+        peer.read_to_string(&mut response).await.unwrap();
+        let status = if connect { "200" } else { "101" };
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
+        assert!(response.ends_with("\r\n\r\n"));
+    }
+}
+
+#[tokio::test]
+async fn half_close_waits_for_connect_and_switching_protocols_flush() {
+    for connect in [true, false] {
+        blocked_upgrade(connect, false).await;
+    }
+}
+
+#[tokio::test]
+async fn half_close_propagates_connect_and_switching_protocols_write_errors() {
+    for connect in [true, false] {
+        blocked_upgrade(connect, true).await;
+    }
+}
