@@ -142,7 +142,19 @@ pub(super) fn set_content_length_if_missing(headers: &mut HeaderMap, len: u64) {
 
 #[cfg(all(feature = "client", feature = "http1"))]
 pub(super) fn transfer_encoding_is_chunked(headers: &HeaderMap) -> bool {
-    is_chunked(headers.get_all(http::header::TRANSFER_ENCODING).into_iter())
+    // RFC 9110 section 5.6.1.2: empty list members carry no coding.
+    // Read the admitted field lines backwards without allocating a list.
+    for line in headers.get_all(http::header::TRANSFER_ENCODING).iter().rev() {
+        for item in line.as_bytes().rsplit(|&b| b == b',') {
+            if let Some(start) = item.iter().position(|b| !matches!(b, b' ' | b'\t')) {
+                let item = &item[start..];
+                return item.len() >= 7
+                    && item[..7].eq_ignore_ascii_case(b"chunked")
+                    && item[7..].iter().all(|b| matches!(b, b' ' | b'\t'));
+            }
+        }
+    }
+    false
 }
 
 #[cfg(all(feature = "client", feature = "http1"))]

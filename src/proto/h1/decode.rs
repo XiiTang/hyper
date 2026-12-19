@@ -999,6 +999,30 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_chunked_extensions_over_limit() {
+        check_extension_limit(Decoder::chunked(None, None)).await;
+    }
+
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    async fn response_extension_limit_after_empty_list_members() {
+        use crate::proto::h1::{role::Client, Http1Transaction, ParseContext};
+        let mut head = bytes::BytesMut::from("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked,\r\n\r\n");
+        let response = Client::parse(&mut head, ParseContext {
+            cached_headers: &mut None,
+            req_method: &mut Some(http::Method::GET),
+            h1_parser_config: Default::default(),
+            h1_max_headers: None,
+            h1_max_header_size: None,
+            preserve_header_case: false,
+            #[cfg(feature = "ffi")]
+            preserve_header_order: false,
+            h09_responses: false,
+            on_informational: &mut None,
+        }).unwrap().unwrap();
+        check_extension_limit(Decoder::new(response.decode, None, None)).await;
+    }
+
+    async fn check_extension_limit(mut decoder: Decoder) {
         // construct a chunked body where each individual chunked extension
         // is totally fine, but combined is over the limit.
         let per_chunk = super::CHUNKED_EXTENSIONS_LIMIT * 2 / 3;
@@ -1011,7 +1035,6 @@ mod tests {
         scratch.extend(b"0\r\n\r\n");
         let mut mock_buf = Bytes::from(scratch);
 
-        let mut decoder = Decoder::chunked(None, None);
         let buf1 = decoder
             .decode_fut(&mut mock_buf)
             .await

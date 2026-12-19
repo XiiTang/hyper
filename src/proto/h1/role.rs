@@ -2255,6 +2255,21 @@ mod tests {
             parse_with_method(s, Method::GET)
         }
 
+        for value in [
+            "chunked,",
+            "gzip, , ChUnKeD \t, ,",
+            "chunked\r\nTransfer-Encoding: , \t,",
+        ] {
+            let head = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {}\r\n\r\n", value);
+            assert_eq!(parse(&head).decode, DecodedLength::CHUNKED);
+        }
+        let many = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked{}\r\n\r\n", ",".repeat(8192));
+        assert_eq!(parse(&many).decode, DecodedLength::CHUNKED);
+        assert_eq!(
+            parse("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, ,\r\n\r\n").decode,
+            DecodedLength::CLOSE_DELIMITED
+        );
+
         fn parse_ignores(s: &str) {
             let mut bytes = BytesMut::from(s);
             assert!(
