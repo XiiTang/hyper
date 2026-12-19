@@ -432,3 +432,12 @@ decoder owns the end, trailers and extension limit. test_decoder_response
 and response_extension_limit_after_empty_list_members cover selection
 and the existing decoder error. Reassess at the next Hyper release or
 when a disclosable upstream resolution is available.
+
+## Relayed trailer offers
+
+Boundless src/host/runtime.rs composes TE trailers on forwarding. Its
+reqwest request passes RelayTrailers only for that offer. Client::encode
+adds the HTTP/1.1 Connection option required by RFC 9112 section 7.4.
+Adding it before negotiation would cause HTTP/2 to strip TE as well.
+relay_trailers_preserve_other_connection_options exercises the marked
+wire output. The ordinary client trailer cases retain their supplied fields.

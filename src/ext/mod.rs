@@ -295,3 +295,9 @@ impl std::fmt::Debug for RequestGuard {
 /// HTTP/1 framing and the client TE capability are still enforced.
 #[derive(Clone, Copy, Debug)]
 pub struct LateTrailers;
+
+/// Nominate a relayed TE trailers offer in HTTP/1.1 Connection options.
+/// This marker has no effect on HTTP/2 or on requests without the offer.
+#[cfg(feature = "client")]
+#[derive(Clone, Copy, Debug)]
+pub struct RelayTrailers;

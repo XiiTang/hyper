@@ -1239,6 +1239,19 @@ impl Http1Transaction for Client {
 
         let body = Client::set_length(msg.head, msg.body);
 
+        // Only the selected HTTP/1 encoder can add the hop option without
+        // making HTTP/2 strip the nominated TE field as well.
+        if msg.head.version != Version::HTTP_10
+            && msg.head.extensions.get::<crate::ext::RelayTrailers>().is_some()
+            && headers::te_is_trailers(&msg.head.headers)
+            && !headers::header_value_list_has(
+                msg.head.headers.get_all(header::CONNECTION).into_iter(),
+                "te",
+            )
+        {
+            msg.head.headers.append(header::CONNECTION, HeaderValue::from_static("TE"));
+        }
+
         let init_cap = 30 + msg.head.headers.len() * AVERAGE_HEADER_SIZE;
         dst.reserve(init_cap);
 

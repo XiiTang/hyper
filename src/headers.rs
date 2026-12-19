@@ -48,7 +48,7 @@ pub(super) fn te_is_trailers(headers: &http::HeaderMap) -> bool {
 }
 
 #[cfg(feature = "http1")]
-fn header_value_list_has(values: http::header::ValueIter<'_, HeaderValue>, needle: &str) -> bool {
+pub(super) fn header_value_list_has(values: http::header::ValueIter<'_, HeaderValue>, needle: &str) -> bool {
     for value in values {
         if let Ok(line) = value.to_str() {
             for token in line.split(',') {

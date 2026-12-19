@@ -4555,3 +4555,34 @@ async fn eager_h2_rejects_limited_mode_and_returns_intact_only_before_dequeue() 
         "http://example.com/"
     );
 }
+
+#[tokio::test]
+async fn relay_trailers_preserve_other_connection_options() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (offer, options, expected) in [
+        (true, vec![], "connection: TE\r\n"),
+        (true, vec!["close"], "connection: close\r\nconnection: TE\r\n"),
+        (true, vec!["close", "foo, tE"], "connection: close\r\nconnection: foo, tE\r\n"),
+        (false, vec![], ""),
+    ] {
+        let (client, mut peer) = tokio::io::duplex(4096);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client)).await.unwrap();
+        tokio::spawn(conn);
+        let mut req = Request::get("/").extension(hyper::ext::RelayTrailers);
+        if offer {
+            req = req.header("te", "trailers");
+        }
+        for value in options {
+            req = req.header("connection", value);
+        }
+        let response = sender.send_request(req.body(http_body_util::Empty::<Bytes>::new()).unwrap());
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(peer.read_u8().await.unwrap());
+        }
+        let te = if offer { "te: trailers\r\n" } else { "" };
+        assert_eq!(s(&head), format!("GET / HTTP/1.1\r\n{te}{expected}\r\n"));
+        peer.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+        assert_eq!(response.await.unwrap().status(), 204);
+    }
+}
