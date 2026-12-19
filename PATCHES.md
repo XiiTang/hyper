@@ -408,3 +408,16 @@ classification, timeouts and connection shutdown behavior are preserved.
 The `eager_` tests in `src/client/dispatch.rs` and `tests/client.rs` cover
 limited-mode exclusion, immediate refusal, parked and dropped responses,
 closure before dequeue and dispatch loss after dequeue.
+
+## Listener response trailers discovered during streaming
+
+Boundless src/execution/native/exchange.rs sets LateTrailers for HTTP/1
+responses whose trailer names can first become known after the head.
+Upstream requires a declaration. The opt-in lets the chunk encoder emit
+valid undeclared fields and repeated values. Field validity and the
+client's trailer capability still apply. See the wire tests in
+src/execution/native/state_validation.rs, especially
+state_validation_http_late_trailers_survive_real_http1_encoding,
+state_validation_http_trailers_survive_real_http1_encoding,
+state_validation_http_trailers_require_client_capability and
+state_validation_http_wire_trailers_honor_output_redaction.
