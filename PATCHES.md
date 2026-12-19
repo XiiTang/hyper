@@ -429,8 +429,10 @@ On 1.13.1 an empty last member hid the last coding. RFC 9110 section
 5.6.1.2 requires empty-member tolerance. Scan the accepted lines in
 reverse, preserving the outgoing and server decisions. The normal chunk
 decoder owns the end, trailers and extension limit. test_decoder_response
-and response_extension_limit_after_empty_list_members cover selection
-and the existing decoder error. Reassess at the next Hyper release or
+covers selection. In tests/client.rs, response_extension_limit_after_empty_list_members
+checks the accepted head and the exact extension-limit cause on Incoming.
+Its control receives the payload and both trailer values before peer close.
+Reassess at the next Hyper release or
 when a disclosable upstream resolution is available.
 
 ## Relayed trailer offers

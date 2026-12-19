@@ -1993,6 +1993,54 @@ mod conn {
     }
 
     #[tokio::test]
+    async fn response_extension_limit_after_empty_list_members() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for over_limit in [false, true] {
+                let (io, mut peer) = tokio::io::duplex(64 * 1024);
+                let (mut client, connection) = conn::http1::handshake(TokioIo::new(io))
+                    .await
+                    .unwrap();
+                let driver = tokio::spawn(connection);
+                let request = Request::get("/").body(Empty::<Bytes>::new()).unwrap();
+                let respond = async {
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        assert_ne!(peer.read_buf(&mut head).await.unwrap(), 0);
+                    }
+                    // Each extension fits alone. Only their sum exceeds 16 KiB.
+                    let ext = if over_limit { "x".repeat(9000) } else { "x".into() };
+                    let wire = format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked,\r\n\r\n\
+                         1;{ext}\r\nA\r\n1;{ext}\r\nB\r\n0\r\nX-End: one\r\nX-End: two\r\n\r\n"
+                    );
+                    peer.write_all(wire.as_bytes()).await.unwrap();
+                };
+                let (response, ()) = tokio::join!(client.send_request(request), respond);
+                let response = response.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = response.into_body().collect().await;
+                if over_limit {
+                    let error = body.unwrap_err();
+                    let cause = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+                    assert_eq!(cause.kind(), io::ErrorKind::InvalidData);
+                    assert_eq!(cause.to_string(), "chunk extensions over limit");
+                } else {
+                    let body = body.unwrap();
+                    let values = body.trailers().unwrap().get_all("x-end");
+                    assert_eq!(values.iter().collect::<Vec<_>>(), ["one", "two"]);
+                    assert_eq!(body.to_bytes(), "AB");
+                }
+                // Neither successful completion nor the error can depend on EOF.
+                drop(peer);
+                drop(client);
+                driver.await.unwrap().unwrap();
+            }
+        })
+        .await
+        .expect("the response body must finish while the peer is open");
+    }
+
+    #[tokio::test]
     async fn http1_conn_coerces_http2_streaming_request() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (client_io, server_io) = tokio::io::duplex(1024);
