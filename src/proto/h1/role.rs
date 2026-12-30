@@ -3148,6 +3148,40 @@ mod tests {
 
     #[cfg(feature = "server")]
     #[test]
+    fn selected_spellings_follow_values_and_leave_framing_to_the_encoder() {
+        let mut cases = HeaderCaseMap::default();
+        assert!(cases.append_spelling(b"bad name").is_err());
+        cases.append_spelling(b"X-Proof").unwrap();
+        cases.append_spelling(b"x-PROOF").unwrap();
+        cases.append_spelling(b"X-Local").unwrap();
+        cases.remove(&HeaderName::from_static("x-local"));
+        cases.append_spelling(b"Content-Length").unwrap();
+        let mut head = MessageHead::default();
+        head.extensions.insert(cases);
+        for value in ["one", "two", "three"] {
+            head.headers
+                .append("x-proof", HeaderValue::from_static(value));
+        }
+        head.headers
+            .insert("x-local", HeaderValue::from_static("new"));
+        let mut wire = Vec::new();
+        Server::encode(
+            Encode {
+                head: &mut head,
+                body: Some(crate::proto::BodyLength::Known(10)),
+                keep_alive: true,
+                req_method: &mut None,
+                title_case_headers: false,
+                date_header: false,
+            },
+            &mut wire,
+        )
+        .unwrap();
+        assert_eq!(wire, b"HTTP/1.1 200 OK\r\nX-Proof: one\r\nx-PROOF: two\r\nx-proof: three\r\nx-local: new\r\nContent-Length: 10\r\n\r\n");
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
     fn test_disabled_date_header() {
         use crate::proto::BodyLength;
         use http::header::{CONTENT_LENGTH, HeaderValue};

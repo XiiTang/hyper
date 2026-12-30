@@ -28,7 +28,7 @@
 //!
 //! - **HTTP/1 Reason Phrase**: [`ReasonPhrase`] — Access non-canonical reason phrases in HTTP/1 responses.
 //! - **Informational Responses**: [`on_informational`] — Register callbacks for 1xx HTTP/1 responses on the client.
-//! - **Header Case Tracking**: Internal types for tracking the original casing and order of headers as received.
+//! - **Header Case Tracking**: Original HTTP/1 field names in the message extensions.
 //! - **HTTP/2 Protocol Extensions**: [`Protocol`] — Access the `:protocol` pseudo-header for Extended CONNECT in HTTP/2.
 //!
 //! Some extensions are only available for specific protocols (HTTP/1 or HTTP/2) or use cases (client, server, FFI).
@@ -137,35 +137,35 @@ impl fmt::Debug for Protocol {
 
 /// A map from header names to their original casing as received in an HTTP message.
 ///
-/// If an HTTP/1 response `res` is parsed on a connection whose option
-/// [`preserve_header_case`] was set to true and the response included
-/// the following headers:
-///
-/// ```ignore
-/// x-Bread: Baguette
-/// X-BREAD: Pain
-/// x-bread: Ficelle
-/// ```
-///
-/// Then `res.extensions().get::<HeaderCaseMap>()` will return a map with:
-///
-/// ```ignore
-/// HeaderCaseMap({
-///     "x-bread": ["x-Bread", "X-BREAD", "x-bread"],
-/// })
-/// ```
-///
-/// [`preserve_header_case`]: /client/struct.Client.html#method.preserve_header_case
+/// Enable `preserve_header_case` to receive this extension. On output the
+/// HTTP/1 encoder consumes spellings in order within each name. Remaining
+/// lines use the configured fallback. This does not add or reorder fields.
+/// Rebuild the group if its values are combined, removed or reordered.
 #[cfg(all(any(feature = "client", feature = "server"), feature = "http1"))]
-#[derive(Clone, Debug)]
-pub(crate) struct HeaderCaseMap(HeaderMap<Bytes>);
+#[derive(Clone, Debug, Default)]
+pub struct HeaderCaseMap(HeaderMap<Bytes>);
 
 #[cfg(all(any(feature = "client", feature = "server"), feature = "http1"))]
 impl HeaderCaseMap {
+    /// Record one spelling, deriving its key from the validated name.
+    /// Invalid names leave the map unchanged.
+    pub fn append_spelling(
+        &mut self,
+        spelling: &[u8],
+    ) -> Result<(), http::header::InvalidHeaderName> {
+        let name = HeaderName::from_bytes(spelling)?;
+        self.append(name, Bytes::copy_from_slice(spelling));
+        Ok(())
+    }
+
+    /// Forget every spelling of a field whose lines have been replaced.
+    pub fn remove(&mut self, name: &HeaderName) {
+        self.0.remove(name);
+    }
+
     /// Returns a view of all spellings associated with that header name,
     /// in the order they were found.
-    #[cfg(feature = "client")]
-    pub(crate) fn get_all<'hdr>(
+    pub fn get_all<'hdr>(
         &'hdr self,
         name: &HeaderName,
     ) -> impl Iterator<Item = impl AsRef<[u8]> + 'hdr> + 'hdr {
@@ -177,11 +177,6 @@ impl HeaderCaseMap {
     #[cfg(any(feature = "client", feature = "server"))]
     pub(crate) fn get_all_internal(&self, name: &HeaderName) -> ValueIter<'_, Bytes> {
         self.0.get_all(name).into_iter()
-    }
-
-    #[cfg(any(feature = "client", feature = "server"))]
-    pub(crate) fn default() -> Self {
-        Self(HeaderMap::default())
     }
 
     #[cfg(any(test, feature = "ffi"))]

@@ -443,3 +443,22 @@ adds the HTTP/1.1 Connection option required by RFC 9112 section 7.4.
 Adding it before negotiation would cause HTTP/2 to strip TE as well.
 relay_trailers_preserve_other_connection_options exercises the marked
 wire output. The ordinary client trailer cases retain their supplied fields.
+
+## HTTP/1 field spellings on forwarded responses
+
+Hyper 1.13.1 records HTTP/1 names with preserve_header_case and already
+encodes them per occurrence. Its private extension cannot be detached from
+the read buffer or rebuilt after a proxy filters fields. Expose the opaque
+HeaderCaseMap, ordered lookup, removal of a replaced group and checked
+append. Derive the key from the validated spelling. Keep parsing, framing,
+fallback, trailers and HTTP/2 unchanged.
+
+Boundless reads the map in its Fetch transport and constructs a fresh one
+for surviving response fields in the Listener. Ordinary COS clients read
+specific spellings from case-sensitive dictionaries. The encoder test
+selected_spellings_follow_values_and_leave_framing_to_the_encoder checks
+validation, repeated fields, removal, fallback and generated length.
+Recheck [#2695](https://github.com/hyperium/hyper/issues/2695) on upgrades.
+The public API is still under design ([#3971](https://github.com/hyperium/hyper/pull/3971),
+[#4203](https://github.com/hyperium/hyper/pull/4203)). Drop this patch when
+a release supports detached reading and validated reconstruction.
