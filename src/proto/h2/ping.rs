@@ -22,6 +22,7 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{self, Poll};
 use std::time::{Duration, Instant};
@@ -68,12 +69,17 @@ pub(super) fn channel(ping_pong: PingPong, config: &Config, timer: Time) -> (Rec
         state: KeepAliveState::Init,
         timer: timer.clone(),
     });
+    let reads = config.keep_alive_reads.as_ref().map(|count| Reads {
+        count: count.clone(),
+        seen: count.load(Ordering::Relaxed),
+    });
 
     let last_read_at = keep_alive.as_ref().map(|_| now);
 
     let shared = Arc::new(Mutex::new(Shared {
         bytes,
         last_read_at,
+        is_read_counted: reads.is_some(),
         is_keep_alive_timed_out: false,
         ping_pong,
         ping_sent_at: None,
@@ -88,6 +94,7 @@ pub(super) fn channel(ping_pong: PingPong, config: &Config, timer: Time) -> (Rec
         Ponger {
             bdp,
             keep_alive,
+            reads,
             shared,
         },
     )
@@ -103,6 +110,9 @@ pub(super) struct Config {
     pub(super) keep_alive_timeout: Duration,
     /// If true, sends pings even when there are no active streams.
     pub(super) keep_alive_while_idle: bool,
+    /// If set, every byte the transport has delivered. Its growth counts as
+    /// activity, including while a pong is outstanding.
+    pub(super) keep_alive_reads: Option<Arc<AtomicU64>>,
 }
 
 #[derive(Clone)]
@@ -113,7 +123,15 @@ pub(crate) struct Recorder {
 pub(super) struct Ponger {
     bdp: Option<Bdp>,
     keep_alive: Option<KeepAlive>,
+    reads: Option<Reads>,
     shared: Arc<Mutex<Shared>>,
+}
+
+/// The transport's count of received bytes, apart from `Shared`, whose
+/// reference count tells whether any stream is active.
+struct Reads {
+    count: Arc<AtomicU64>,
+    seen: u64,
 }
 
 struct Shared {
@@ -132,6 +150,8 @@ struct Shared {
     /// If `Some`, keep-alive is enabled, and the Instant is how long ago
     /// the connection read the last frame.
     last_read_at: Option<Instant>,
+    /// `last_read_at` follows the transport instead of what users take.
+    is_read_counted: bool,
 
     is_keep_alive_timed_out: bool,
     timer: Time,
@@ -263,6 +283,26 @@ impl Recorder {
 // ===== impl Ponger =====
 
 impl Ponger {
+    /// Whether the connection must read before this is polled, so that bytes
+    /// that arrived by the deadline still count.
+    #[cfg(feature = "client")]
+    pub(super) fn is_read_counted(&self) -> bool {
+        self.reads.is_some()
+    }
+
+    /// Notes whether the connection's last poll received anything.
+    #[cfg(feature = "client")]
+    pub(super) fn record_reads(&mut self) {
+        if let Some(reads) = &mut self.reads {
+            let count = reads.count.load(Ordering::Relaxed);
+            if count != reads.seen {
+                reads.seen = count;
+                let mut locked = self.shared.lock().panic_if_poisoned();
+                locked.last_read_at = Some(locked.timer.now());
+            }
+        }
+    }
+
     pub(super) fn poll(&mut self, cx: &mut task::Context<'_>) -> Poll<Ponged> {
         let mut locked = self.shared.lock().panic_if_poisoned();
         let now = locked.timer.now(); // hoping this is fine to move within the lock
@@ -310,7 +350,7 @@ impl Ponger {
             }
             Poll::Pending => {
                 if let Some(ka) = &mut self.keep_alive {
-                    if let Err(KeepAliveTimedOut) = ka.maybe_timeout(cx) {
+                    if let Err(KeepAliveTimedOut) = ka.maybe_timeout(cx, &locked) {
                         self.keep_alive = None;
                         locked.is_keep_alive_timed_out = true;
                         return Poll::Ready(Ponged::KeepAliveTimedOut);
@@ -348,7 +388,7 @@ impl Shared {
     }
 
     fn update_last_read_at(&mut self) {
-        if self.last_read_at.is_some() {
+        if self.last_read_at.is_some() && !self.is_read_counted {
             self.last_read_at = Some(self.timer.now());
         }
     }
@@ -483,14 +523,23 @@ impl KeepAlive {
         }
     }
 
-    fn maybe_timeout(&mut self, cx: &mut task::Context<'_>) -> Result<(), KeepAliveTimedOut> {
+    fn maybe_timeout(
+        &mut self,
+        cx: &mut task::Context<'_>,
+        shared: &Shared,
+    ) -> Result<(), KeepAliveTimedOut> {
         match self.state {
             KeepAliveState::PingSent => {
-                if Pin::new(&mut self.sleep).poll(cx).is_pending() {
-                    return Ok(());
+                while Pin::new(&mut self.sleep).poll(cx).is_ready() {
+                    let silent_until = shared.last_read_at() + self.timeout;
+                    if !shared.is_read_counted || silent_until <= self.timer.now() {
+                        trace!("keep-alive timeout ({:?}) reached", self.timeout);
+                        return Err(KeepAliveTimedOut);
+                    }
+                    // Bytes arrived while the pong was outstanding.
+                    self.timer.reset(&mut self.sleep, silent_until);
                 }
-                trace!("keep-alive timeout ({:?}) reached", self.timeout);
-                Err(KeepAliveTimedOut)
+                Ok(())
             }
             KeepAliveState::Init | KeepAliveState::Scheduled(..) => Ok(()),
         }

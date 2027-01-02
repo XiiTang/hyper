@@ -5,6 +5,7 @@ use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -607,6 +608,26 @@ where
     /// Default is 20 seconds.
     pub fn keep_alive_timeout(&mut self, timeout: Duration) -> &mut Self {
         self.h2_builder.keep_alive_timeout = timeout;
+        self
+    }
+
+    /// Counts any received byte as a sign of life for keep-alive.
+    ///
+    /// `received` is the total number of plaintext bytes that this
+    /// connection's transport has delivered to hyper. The transport adds to
+    /// it in `poll_read`, and no other connection shares it.
+    ///
+    /// The interval then runs from the last received byte rather than from
+    /// what users last took. Once a ping is sent, the connection closes after
+    /// `keep_alive_timeout` without any byte, and an acknowledgement alone no
+    /// longer has to arrive in that time. On a slow link the acknowledgement
+    /// waits behind data the server has already written. A peer that keeps
+    /// sending but no longer answers stays connected.
+    ///
+    /// Default is unset, which waits for the acknowledgement. Does nothing if
+    /// `keep_alive_interval` is disabled.
+    pub fn keep_alive_reads(&mut self, received: Arc<AtomicU64>) -> &mut Self {
+        self.h2_builder.keep_alive_reads = Some(received);
         self
     }
 

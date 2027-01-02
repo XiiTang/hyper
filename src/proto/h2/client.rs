@@ -3,6 +3,7 @@ use std::{
     future::Future,
     marker::PhantomData,
     pin::Pin,
+    sync::{atomic::AtomicU64, Arc},
     task::{Context, Poll},
     time::Duration,
 };
@@ -90,6 +91,7 @@ pub(crate) struct Config {
     pub(crate) keep_alive_interval: Option<Duration>,
     pub(crate) keep_alive_timeout: Duration,
     pub(crate) keep_alive_while_idle: bool,
+    pub(crate) keep_alive_reads: Option<Arc<AtomicU64>>,
     pub(crate) max_concurrent_reset_streams: Option<usize>,
     pub(crate) max_send_buffer_size: usize,
     pub(crate) max_pending_accept_reset_streams: Option<usize>,
@@ -113,6 +115,7 @@ impl Default for Config {
             keep_alive_interval: None,
             keep_alive_timeout: Duration::from_secs(20),
             keep_alive_while_idle: false,
+            keep_alive_reads: None,
             max_concurrent_reset_streams: None,
             max_send_buffer_size: DEFAULT_MAX_SEND_BUF_SIZE,
             max_pending_accept_reset_streams: None,
@@ -169,6 +172,7 @@ fn new_ping_config(config: &Config) -> ping::Config {
         keep_alive_interval: config.keep_alive_interval,
         keep_alive_timeout: config.keep_alive_timeout,
         keep_alive_while_idle: config.keep_alive_while_idle,
+        keep_alive_reads: config.keep_alive_reads.clone(),
     }
 }
 
@@ -264,19 +268,33 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
-        match this.ponger.poll(cx) {
-            Poll::Ready(ping::Ponged::SizeUpdate(wnd)) => {
-                this.conn.set_target_window_size(wnd);
-                this.conn.set_initial_window_size(wnd)?;
+        let read_first = this.ponger.is_read_counted();
+        loop {
+            if read_first {
+                if let Poll::Ready(ended) = Pin::new(&mut this.conn).poll(cx) {
+                    return Poll::Ready(ended);
+                }
+                this.ponger.record_reads();
             }
-            Poll::Ready(ping::Ponged::KeepAliveTimedOut) => {
-                debug!("connection keep-alive timed out");
-                return Poll::Ready(Ok(()));
+            match this.ponger.poll(cx) {
+                Poll::Ready(ping::Ponged::SizeUpdate(wnd)) => {
+                    this.conn.set_target_window_size(wnd);
+                    this.conn.set_initial_window_size(wnd)?;
+                    if read_first {
+                        continue;
+                    }
+                }
+                Poll::Ready(ping::Ponged::KeepAliveTimedOut) => {
+                    debug!("connection keep-alive timed out");
+                    return Poll::Ready(Ok(()));
+                }
+                // A queued PING wakes this task through h2.
+                Poll::Pending if read_first => return Poll::Pending,
+                Poll::Pending => {}
             }
-            Poll::Pending => {}
-        }
 
-        Pin::new(&mut this.conn).poll(cx)
+            return Pin::new(&mut this.conn).poll(cx);
+        }
     }
 }
 

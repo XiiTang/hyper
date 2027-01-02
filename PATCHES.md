@@ -462,3 +462,38 @@ Recheck [#2695](https://github.com/hyperium/hyper/issues/2695) on upgrades.
 The public API is still under design ([#3971](https://github.com/hyperium/hyper/pull/3971),
 [#4203](https://github.com/hyperium/hyper/pull/4203)). Drop this patch when
 a release supports detached reading and validated reconstruction.
+
+## Keep-alive that counts received bytes (Boundless #3631)
+
+Upstream 1.13.1 starts the keep-alive interval when a user takes a frame, and
+closes the connection when a PING is not acknowledged within the timeout. On a
+slow link the acknowledgement waits behind data the peer has already written,
+so a connection whose data keeps arriving is closed, with every call on it.
+Boundless gRPC's 2 MiB stream windows let more data wait ahead of it.
+
+`client::conn::http2::Builder::keep_alive_reads` takes the transport's count of
+received plaintext bytes. Boundless src/protocols/grpc/endpoints.rs sets it.
+Selected, it changes these paths:
+
+- The interval runs from the last received byte. Taking DATA, a head or
+  trailers no longer restarts it, so reading buffered data cannot hide a silent
+  peer.
+- The timeout runs from the later of the PING and the last received byte.
+  Upstream's fixed wait for the acknowledgement is dropped for this reason. A
+  peer that keeps sending but no longer answers stays connected, and a break
+  after a late byte is found later than upstream finds it. Callers bound that
+  with their own deadlines.
+- The connection reads before it checks the timer, so a byte already readable
+  at the deadline counts. An ended connection reports its own end first.
+
+One PING stays outstanding until it is acknowledged, as h2 requires. Without
+the option, and on servers, every path is upstream's, including the order of
+the timer and the read. The timeout error, connection close, `while_idle`,
+GOAWAY, EOF and the adaptive window's own PINGs are unchanged in both cases.
+
+This is a local choice of meaning, not an upstream defect. grpc-go and grpc-java
+also treat received data as life, while upstream documents the acknowledgement.
+Retire it if hyper offers an equivalent. tests/h2_keep_alive_reads.rs covers
+trickled bytes with and without the option, a silent peer behind buffered data,
+a late acknowledgement and a byte readable at the deadline. The upstream
+keep-alive tests in tests/client.rs and tests/server.rs run unchanged.

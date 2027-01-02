@@ -167,6 +167,7 @@ where
             // If keep-alive is enabled for servers, always enabled while
             // idle, so it can more aggressively close dead connections.
             keep_alive_while_idle: true,
+            keep_alive_reads: None,
         };
 
         Server {
